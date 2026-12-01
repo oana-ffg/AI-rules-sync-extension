@@ -63,6 +63,17 @@ Rule file paths must be relative and stay inside the first workspace folder; sym
 
 In [Restricted Mode](https://code.visualstudio.com/docs/editor/workspace-trust), the rule file list is only read from your user settings, so an untrusted repository cannot choose which files the editor overwrites.
 
+### Reporting an issue
+
+Click **Report Issue** in the rules editor or run **Agent Rules: Report Issue** from the Command Palette.
+Include a description and, if you want a reply, an email address. Every report includes the
+extension version and operating system. Diagnostics are off by default. If you opt in, you can
+review the exact text before submitting, including the VS Code version and the most recent load
+and save outcome categories.
+
+If sending fails, you can copy the report, copy any opted-in diagnostics separately, or open
+[GitHub Issues](https://github.com/oana-ffg/AI-rules-sync-extension/issues).
+
 ## Development
 
 ### Setup

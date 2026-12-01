@@ -2,6 +2,8 @@ import * as vscode from 'vscode';
 import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
+import { ReportIssuePanel } from './reportPanel';
+import { SyncDiagnostics } from './reportDiagnostics';
 
 type FileStatus = {
     file: string;
@@ -88,8 +90,11 @@ function readRuleFiles(workspace: string, files: string[]): RuleFile[] {
 }
 
 export function activate(context: vscode.ExtensionContext) {
+    const syncDiagnostics = new SyncDiagnostics();
+    const reportIssue = new ReportIssuePanel(context.extension.packageJSON.version, syncDiagnostics);
+    const openReport = vscode.commands.registerCommand('agentRulesSync.reportIssue', () => reportIssue.show());
     const openRulesEditor = vscode.commands.registerCommand('agentRulesSync.openRulesEditor', () => {
-        AgentRulesPanel.createOrShow();
+        AgentRulesPanel.createOrShow(syncDiagnostics, () => reportIssue.show());
     });
 
     // Status bar button for easy access
@@ -152,7 +157,7 @@ export function activate(context: vscode.ExtensionContext) {
         vscode.window.showInformationMessage(`Removed ${fileToRemove} from agent rule files`);
     });
 
-    context.subscriptions.push(statusBarItem, openRulesEditor, addRuleFile, removeRuleFile);
+    context.subscriptions.push(statusBarItem, openRulesEditor, addRuleFile, removeRuleFile, openReport, reportIssue);
 }
 
 /**
@@ -167,7 +172,7 @@ class AgentRulesPanel {
     // Rules body as last loaded or saved; files that drift from it need confirmation to overwrite.
     private _baseline: string | undefined;
 
-    public static createOrShow() {
+    public static createOrShow(diagnostics: SyncDiagnostics, openReport: () => void) {
         const column = vscode.window.activeTextEditor?.viewColumn;
 
         if (AgentRulesPanel.currentPanel) {
@@ -188,10 +193,14 @@ class AgentRulesPanel {
             }
         );
 
-        AgentRulesPanel.currentPanel = new AgentRulesPanel(panel);
+        AgentRulesPanel.currentPanel = new AgentRulesPanel(panel, diagnostics, openReport);
     }
 
-    private constructor(panel: vscode.WebviewPanel) {
+    private constructor(
+        panel: vscode.WebviewPanel,
+        private readonly diagnostics: SyncDiagnostics,
+        openReport: () => void
+    ) {
         this._panel = panel;
         this._panel.webview.html = this._getHtmlForWebview();
 
@@ -214,6 +223,9 @@ class AgentRulesPanel {
                         break;
                     case 'load':
                         this._loadContent();
+                        break;
+                    case 'reportIssue':
+                        openReport();
                         break;
                 }
             },
@@ -244,6 +256,7 @@ class AgentRulesPanel {
             if (typeof content !== 'string') throw new Error('Invalid save request');
             await this._saveToAllFiles(content);
         } catch (error) {
+            this.diagnostics.recordSave('failed');
             const message = `Saving agent rules failed: ${errorMessage(error)}`;
             vscode.window.showErrorMessage(message);
             this._panel.webview.postMessage({ command: 'saveResults', error: message, results: [] });
@@ -258,6 +271,7 @@ class AgentRulesPanel {
         const workspace = this._workspacePath();
 
         if (!workspace) {
+            this.diagnostics.recordSave('no workspace');
             const error = 'No workspace folder found';
             vscode.window.showErrorMessage(error);
             this._panel.webview.postMessage({
@@ -269,6 +283,7 @@ class AgentRulesPanel {
         }
 
         if (syncedFiles.length === 0) {
+            this.diagnostics.recordSave('no files configured');
             const error = 'No rule files configured';
             vscode.window.showErrorMessage(error);
             this._panel.webview.postMessage({ command: 'saveResults', error, results: [] });
@@ -290,6 +305,7 @@ class AgentRulesPanel {
                 overwrite
             );
             if (choice !== overwrite) {
+                this.diagnostics.recordSave('cancelled');
                 this._panel.webview.postMessage({ command: 'saveResults', error: 'Save cancelled', results: [] });
                 this._postStatuses();
                 return;
@@ -318,6 +334,7 @@ class AgentRulesPanel {
         const failed = results.filter(r => !r.success);
         if (successful > 0) this._baseline = content;
 
+        this.diagnostics.recordSave(failed.length === 0 ? 'saved' : 'file errors');
         if (failed.length === 0) {
             vscode.window.showInformationMessage(`Successfully saved to ${successful} file(s)`);
         } else {
@@ -336,6 +353,10 @@ class AgentRulesPanel {
         const workspace = this._workspacePath();
         const files = workspace ? readRuleFiles(workspace, configuredRuleFiles()) : [];
         const source = files.find(f => f.state === 'present');
+        if (!workspace) this.diagnostics.recordLoad('no workspace');
+        else if (files.length === 0) this.diagnostics.recordLoad('no files configured');
+        else if (files.some(file => file.state === 'error')) this.diagnostics.recordLoad('read errors');
+        else this.diagnostics.recordLoad(source ? 'loaded' : 'no rules found');
         this._baseline = source?.body ?? '';
 
         this._panel.webview.postMessage({
@@ -411,6 +432,7 @@ class AgentRulesPanel {
         .controls {
             margin-bottom: 15px;
             display: flex;
+            flex-wrap: wrap;
             gap: 10px;
         }
 
@@ -484,6 +506,7 @@ class AgentRulesPanel {
         <div class="controls">
             <button class="button" id="loadBtn">Load Rules</button>
             <button class="button" id="saveBtn">Save to All Rule Files</button>
+            <button class="button" id="reportBtn">Report Issue</button>
         </div>
 
         <div class="editor-container">
@@ -499,6 +522,9 @@ class AgentRulesPanel {
         const loadBtn = document.getElementById('loadBtn');
         const saveBtn = document.getElementById('saveBtn');
         const statusDiv = document.getElementById('status');
+        document.getElementById('reportBtn').addEventListener('click', () => {
+            vscode.postMessage({ command: 'reportIssue' });
+        });
         const fileListDiv = document.getElementById('fileList');
         let statusTimer;
 

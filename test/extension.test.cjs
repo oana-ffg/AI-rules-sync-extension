@@ -5,6 +5,8 @@ const os = require('node:os');
 const path = require('node:path');
 const Module = require('node:module');
 const vm = require('node:vm');
+const https = require('https');
+const { EventEmitter } = require('node:events');
 
 const commands = new Map();
 let workspaceFolder;
@@ -15,7 +17,15 @@ let warnings = [];
 let inputBox;
 let configUpdates = [];
 let configListener;
+let copiedText;
+let openedUrl;
 const vscode = {
+    version: '1.110.2',
+    Uri: { parse: value => value },
+    env: {
+        clipboard: { async writeText(value) { copiedText = value; } },
+        async openExternal(url) { openedUrl = url; return true; },
+    },
     commands: { registerCommand(name, callback) { commands.set(name, callback); return { dispose() {} }; } },
     StatusBarAlignment: { Right: 1 },
     ViewColumn: { One: 1 },
@@ -37,18 +47,20 @@ const vscode = {
         async showWarningMessage(message) { warnings.push(message); return typeof warningChoice === 'function' ? warningChoice() : warningChoice; },
         async showInputBox(options) { return inputBox(options); },
         createWebviewPanel(viewType, title, column, options) {
-            panel = {
-                options,
+            const webviewPanel = {
+                viewType, title, options,
                 messages: [],
                 webview: {
-                    onDidReceiveMessage(callback) { panel.receive = callback; },
-                    postMessage(message) { panel.messages.push(message); },
+                    onDidReceiveMessage(callback) { webviewPanel.receive = callback; return { dispose() {} }; },
+                    postMessage(message) { webviewPanel.messages.push(message); },
                 },
-                onDidDispose(callback) { this.onDispose = callback; },
+                onDidDispose(callback) { this.onDispose = callback; return { dispose() {} }; },
                 onDidChangeViewState(callback) { this.onViewState = callback; },
-                dispose() {},
+                reveal() { this.revealed = true; },
+                dispose() { const listener = this.onDispose; this.onDispose = undefined; listener?.(); },
             };
-            return panel;
+            panel = webviewPanel;
+            return webviewPanel;
         },
     },
 };
@@ -58,11 +70,10 @@ Module._load = function (name, ...args) {
 };
 let extension;
 try { extension = require('../out/extension'); } finally { Module._load = originalLoad; }
-extension.activate({ extensionUri: {}, subscriptions: [] });
+extension.activate({ extension: { packageJSON: { version: '1.2.0' } }, subscriptions: [] });
 
 async function withPanel(t, files, callback) {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rules-sync-test-'));
-    t.after(() => { panel.onDispose(); fs.rmSync(root, { recursive: true, force: true }); });
     warningChoice = undefined;
     warnings = [];
     configUpdates = [];
@@ -75,7 +86,9 @@ async function withPanel(t, files, callback) {
         fs.writeFileSync(path.join(workspaceFolder, name), content);
     }
     commands.get('agentRulesSync.openRulesEditor')();
-    await callback(panel);
+    const editorPanel = panel;
+    t.after(() => { editorPanel.dispose(); fs.rmSync(root, { recursive: true, force: true }); });
+    await callback(editorPanel);
 }
 
 test('reports each configured file once when the first file is missing', async (t) => {
@@ -110,14 +123,20 @@ test('a failed save without a workspace still sends a result to enable the butto
 
 function runWebview(panel) {
     const elements = new Map();
+    const posted = [];
     const element = () => ({
-        children: [], style: {}, addEventListener() {},
+        children: [], style: {}, value: '', checked: false, listeners: new Map(),
+        addEventListener(type, handler) { this.listeners.set(type, handler); },
+        emit(type) { this.listeners.get(type)?.({ preventDefault() {} }); },
+        focus() {},
+        setAttribute(name, value) { this[name] = value; },
         appendChild(child) { this.children.push(child); },
         replaceChildren() { this.children = []; },
     });
+    for (const match of panel.webview.html.matchAll(/\bid="([^"]+)"/g)) elements.set(match[1], element());
     let receive;
     const context = vm.createContext({
-        acquireVsCodeApi: () => ({ postMessage() {} }),
+        acquireVsCodeApi: () => ({ postMessage(message) { posted.push(message); } }),
         document: {
             getElementById(id) { if (!elements.has(id)) elements.set(id, element()); return elements.get(id); },
             createElement: element,
@@ -127,7 +146,7 @@ function runWebview(panel) {
         clearTimeout() {},
     });
     vm.runInContext(panel.webview.html.match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/)[1], context);
-    return { context, elements, receive(message) { receive({ data: message }); } };
+    return { context, elements, posted, receive(message) { receive({ data: message }); } };
 }
 
 test('renders file names as text rather than HTML', async (t) => {
@@ -453,4 +472,234 @@ test('still writes a frontmatter separator when the old closing fence ended the 
         const second = await countWrites(t, () => panel.receive({ command: 'save', content: '' }));
         assert.equal(second.writes, 0);
     });
+});
+
+test('opens the same report panel from the command palette and the rules editor button', async (t) => {
+    await withPanel(t, {}, async editor => {
+        const editorView = runWebview(editor);
+        editorView.elements.get('reportBtn').emit('click');
+        assert.equal(editorView.posted.at(-1).command, 'reportIssue');
+        await editor.receive(editorView.posted.at(-1));
+        const report = panel;
+        t.after(() => report.dispose());
+        assert.equal(report.title, 'Report Issue');
+        assert.equal(report.viewType, 'agentRulesReportIssue');
+        assert.deepEqual(report.options.localResourceRoots, []);
+        commands.get('agentRulesSync.reportIssue')();
+        assert.equal(panel, report);
+        assert.equal(report.revealed, true);
+    });
+});
+
+test('defaults diagnostics off and preserves form fields and a redacted exact preview through failure', async (t) => {
+    await withPanel(t, { 'secret-rules.md': 'Private rules and git@example.com:secret/remote.git' }, async editor => {
+        ruleFiles.push(path.join(workspaceFolder, 'other-secret.md'));
+        await editor.receive({ command: 'load' });
+        await editor.receive({ command: 'save', content: 'New secret instructions' });
+        commands.get('agentRulesSync.reportIssue')();
+        const report = panel;
+        t.after(() => report.dispose());
+
+        assert.match(report.webview.html, /<input type="checkbox" id="opt-in"[^>]* disabled>/);
+        assert.doesNotMatch(report.webview.html, /id="opt-in"[^>]*\bchecked\b/);
+        assert.match(report.webview.html, /id="diagnostics"[^>]* hidden>/);
+        const view = runWebview(report);
+        await report.receive(view.posted.at(-1));
+        const diagnostics = report.messages.at(-1).text;
+        view.receive(report.messages.at(-1));
+        assert.match(diagnostics, /VS Code version: 1\.110\.2/);
+        assert.match(diagnostics, /Most recent rules load: read errors/);
+        assert.match(diagnostics, /Most recent rules save: file errors/);
+        assert.doesNotMatch(diagnostics, /secret|workspace|\.md|git@/i);
+        assert.equal(view.elements.get('preview').textContent, diagnostics);
+
+        const form = view.elements.get('report');
+        const optIn = view.elements.get('opt-in');
+        form.emit('submit');
+        assert.equal(view.posted.at(-1).includeLogs, false);
+        assert.equal(view.posted.at(-1).logs, undefined);
+        await report.receive(view.posted.at(-1));
+        view.receive(report.messages.at(-1));
+        assert.match(view.elements.get('error').textContent, /description/);
+        assert.equal(view.elements.get('fallback').hidden, false);
+        assert.equal(view.elements.get('copy-diagnostics').hidden, true);
+
+        view.elements.get('summary').value = 'Sync issue';
+        view.elements.get('description').value = 'A report to retain.';
+        view.elements.get('reply').value = 'private@example.test';
+        optIn.checked = true;
+        form.emit('input');
+        assert.equal(view.elements.get('diagnostics').hidden, false);
+        assert.equal(view.elements.get('copy-diagnostics').hidden, false);
+        view.elements.get('copy-diagnostics').emit('click');
+        await report.receive(view.posted.at(-1));
+        assert.equal(copiedText, diagnostics);
+
+        view.elements.get('copy').emit('click');
+        await report.receive(view.posted.at(-1));
+        assert.match(copiedText, /Project: ai-rules-sync-extension\nVersion: 1\.2\.0\nOS: .+\nReport ID: [0-9a-f-]{36}\nSummary: Sync issue\n\nA report to retain\.$/);
+        assert.doesNotMatch(copiedText, /private@example|VS Code version|Most recent/);
+        view.elements.get('issues').emit('click');
+        await report.receive(view.posted.at(-1));
+        assert.equal(openedUrl, 'https://github.com/oana-ffg/AI-rules-sync-extension/issues');
+
+        form.emit('submit');
+        assert.equal(view.posted.at(-1).includeLogs, true);
+        view.receive({ type: 'result', ok: false, deliveryUncertain: true, message: 'Try again later.', retryAt: Date.now() + 30_000 });
+        assert.match(view.elements.get('delivery-note').textContent, /send a separate report/);
+        assert.equal(view.elements.get('submit').disabled, true);
+        assert.equal(view.elements.get('description').value, 'A report to retain.');
+        assert.equal(view.elements.get('reply').value, 'private@example.test');
+        assert.equal(view.elements.get('preview').textContent, diagnostics);
+    });
+});
+
+test('submits the preview verbatim over host HTTPS with the v1 JSON headers', async (t) => {
+    const requests = [];
+    const originalRequest = https.request;
+    https.request = (url, options, receive) => {
+        const request = new EventEmitter();
+        request.end = body => {
+            requests.push({ url: String(url), options, body });
+            const challenge = options.method === 'GET';
+            const payload = challenge
+                ? { token: 'fixture-token', difficulty: 0, expiresAt: new Date(Date.now() + 60_000).toISOString() }
+                : { ok: true, reportId: JSON.parse(body).reportId };
+            const response = new EventEmitter();
+            response.statusCode = challenge ? 200 : 201;
+            response.headers = {};
+            receive(response);
+            response.emit('data', Buffer.from(JSON.stringify(payload), 'utf8'));
+            response.emit('end');
+        };
+        return request;
+    };
+    t.after(() => { https.request = originalRequest; });
+    commands.get('agentRulesSync.reportIssue')();
+    const report = panel;
+    t.after(() => report.dispose());
+    const view = runWebview(report);
+    await report.receive(view.posted.at(-1));
+    view.receive(report.messages.at(-1));
+    const preview = view.elements.get('preview').textContent;
+    view.elements.get('description').value = 'Sync fails for this setting: Æ';
+    view.elements.get('opt-in').checked = true;
+    view.elements.get('report').emit('input');
+    view.elements.get('report').emit('submit');
+    await report.receive(view.posted.at(-1));
+    view.receive(report.messages.at(-1));
+
+    assert.deepEqual(requests.map(({ url, options }) => [url, options.method]), [
+        ['https://issue-intake.firefungames.workers.dev/v1/challenge', 'GET'],
+        ['https://issue-intake.firefungames.workers.dev/v1/reports', 'POST'],
+    ]);
+    const { body, options: { headers } } = requests[1];
+    assert.deepEqual(headers, {
+        'Content-Type': 'application/json',
+        'Content-Length': Buffer.byteLength(body, 'utf8'),
+    });
+    const payload = JSON.parse(body);
+    assert.equal(payload.logs, preview);
+    assert.equal(payload.includeLogs, true);
+    assert.equal(payload.challengeNonce, '0');
+    assert.equal(payload.message, 'Sync fails for this setting: Æ');
+    assert.equal(report.messages.at(-1).ok, true);
+    assert.equal(view.elements.get('status').textContent, `Report submitted. Report ID: ${payload.reportId}`);
+});
+
+test('cancels the host HTTPS request from the form and re-enables editing', async (t) => {
+    const originalRequest = https.request;
+    let requestSignal;
+    let requestCount = 0;
+    https.request = (_url, { signal }) => {
+        requestCount++;
+        requestSignal = signal;
+        const request = new EventEmitter();
+        request.end = () => signal.addEventListener('abort', () => request.emit('error', new Error('aborted')), { once: true });
+        return request;
+    };
+    t.after(() => { https.request = originalRequest; });
+    commands.get('agentRulesSync.reportIssue')();
+    const report = panel;
+    t.after(() => report.dispose());
+    const view = runWebview(report);
+    view.elements.get('description').value = 'Keep this description';
+    view.elements.get('report').emit('submit');
+    const pending = report.receive(view.posted.at(-1));
+    assert.equal(view.elements.get('fields').disabled, true);
+    assert.equal(view.elements.get('cancel').hidden, false);
+    assert.equal(requestSignal.aborted, false);
+    view.elements.get('cancel').emit('click');
+    await report.receive(view.posted.at(-1));
+    await pending;
+    view.receive(report.messages.at(-1));
+    assert.equal(requestSignal.aborted, true);
+    assert.equal(requestCount, 1);
+    assert.equal(view.elements.get('fields').disabled, false);
+    assert.equal(view.elements.get('submit').disabled, false);
+    assert.equal(view.elements.get('description').value, 'Keep this description');
+    assert.match(view.elements.get('error').textContent, /cancelled/);
+});
+
+test('bounds HTTPS responses and requests while retaining retry headers on non-JSON errors', async (t) => {
+    const originalRequest = https.request;
+    const originalTimer = global.setTimeout;
+    const warnings = [];
+    const originalWarn = console.warn;
+    const originalError = console.error;
+    console.warn = message => warnings.push(message);
+    console.error = message => warnings.push(message);
+    let responseKind = 'oversize';
+    let expire;
+    global.setTimeout = (callback, delay, ...args) => {
+        if (delay === 30_000) {
+            expire = callback;
+            return undefined;
+        }
+        return originalTimer(callback, delay, ...args);
+    };
+    https.request = (_url, options, receive) => {
+        const request = new EventEmitter();
+        request.end = () => {
+            if (responseKind === 'timeout') {
+                options.signal.addEventListener('abort', () => request.emit('error', new Error('timeout')), { once: true });
+                return;
+            }
+            const response = new EventEmitter();
+            response.destroy = error => response.emit('error', error);
+            response.statusCode = responseKind === 'oversize' ? 200 : 429;
+            response.headers = { 'retry-after': '5' };
+            receive(response);
+            response.emit('data', responseKind === 'oversize' ? Buffer.alloc(65_537) : Buffer.from('<html>429</html>'));
+            response.emit('end');
+        };
+        return request;
+    };
+    t.after(() => {
+        https.request = originalRequest;
+        global.setTimeout = originalTimer;
+        console.warn = originalWarn;
+        console.error = originalError;
+    });
+    commands.get('agentRulesSync.reportIssue')();
+    const report = panel;
+    t.after(() => report.dispose());
+    const submit = () => report.receive({ command: 'submit', message: 'Network edge cases' });
+
+    await submit();
+    assert.match(report.messages.at(-1).message, /unavailable/);
+
+    responseKind = 'timeout';
+    const pending = submit();
+    expire();
+    await pending;
+    assert.match(report.messages.at(-1).message, /unavailable/);
+
+    responseKind = 'non-JSON';
+    const since = Date.now();
+    await submit();
+    const result = report.messages.at(-1);
+    assert.match(result.message, /rate limiting/);
+    assert.ok(result.retryAt >= since + 5000);
+    assert.ok(warnings.some(message => /response that was not JSON/.test(message)));
 });

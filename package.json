@@ -36,6 +36,11 @@
         "category": "Agent Rules"
       },
       {
+        "command": "agentRulesSync.reportIssue",
+        "title": "Report Issue",
+        "category": "Agent Rules"
+      },
+      {
         "command": "agentRulesSync.addRuleFile",
         "title": "Add Agent Rule File",
         "category": "Agent Rules"
@@ -92,7 +97,7 @@
     "vscode:prepublish": "npm run compile",
     "compile": "tsc -p ./",
     "watch": "tsc -watch -p ./",
-    "test": "npm run compile && node --test test/extension.test.cjs",
+    "test": "npm run compile && node --test",
     "package": "vsce package"
   },
   "devDependencies": {
