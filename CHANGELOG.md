@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.3.0
+
+- Report issues directly from the rules editor or with **Agent Rules: Report Issue** in the Command Palette.
+- Optionally include a reply email and attach diagnostics. Diagnostics are off by default and can be previewed before sending. If submission fails, copy the report or open GitHub Issues.
+- Skip writing rule files whose contents are already up to date, preserving their modification times.
+
 ## 1.2.0
 
 - **Overwrite protection:** saving asks before overwriting a rule file whose content differs from the loaded rules, including edits made on disk after loading.

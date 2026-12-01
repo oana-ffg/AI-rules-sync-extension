@@ -2,7 +2,7 @@
   "name": "agent-rules-sync",
   "displayName": "Agent Rules Sync",
   "description": "Unified editor for syncing coding agent rule files (AGENTS.md, CLAUDE.md, .cursor/rules/project-rules.mdc)",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "publisher": "FireFunGames",
   "license": "MIT",
   "repository": {
