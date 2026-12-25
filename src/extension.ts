@@ -51,7 +51,7 @@ function ruleFilePath(workspace: string, file: string): string {
 // YAML frontmatter (e.g. Cursor's `alwaysApply`) configures one tool's file, so it is
 // kept per file and never copied into the shared rules body. A leading BOM is kept with it.
 function splitFrontmatter(text: string): { frontmatter: string; body: string } {
-    const [frontmatter] = /^﻿?(?:---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$))?/.exec(text)!;
+    const [frontmatter] = /^\uFEFF?(?:---\r?\n(?:[\s\S]*?\r?\n)??---(?:\r?\n|$))?/.exec(text)!;
     return { frontmatter, body: text.slice(frontmatter.length) };
 }
 

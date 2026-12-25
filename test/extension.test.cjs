@@ -392,6 +392,18 @@ test('keeps a newline after frontmatter that ended the file', async (t) => {
     });
 });
 
+test('empty frontmatter stays with its own file and does not hide rules above a horizontal line', async (t) => {
+    const rules = 'first\n\n---\nsecond\n';
+    await withPanel(t, { 'rules.mdc': '---\n---\n' + rules, 'AGENTS.md': rules }, async (panel) => {
+        await panel.receive({ command: 'load' });
+        assert.equal(panel.messages.at(-1).content, rules);
+        assert.deepEqual(panel.messages.at(-1).files.map((file) => file.inSync), [true, true]);
+        await panel.receive({ command: 'save', content: 'new rules' });
+        assert.equal(fs.readFileSync(path.join(workspaceFolder, 'rules.mdc'), 'utf8'), '---\n---\nnew rules');
+        assert.equal(fs.readFileSync(path.join(workspaceFolder, 'AGENTS.md'), 'utf8'), 'new rules');
+    });
+});
+
 test('keeps a byte order mark and its frontmatter with their own file', async (t) => {
     await withPanel(t, { 'rules.mdc': '\uFEFF---\nalwaysApply: true\n---\nshared', 'AGENTS.md': 'shared' }, async (panel) => {
         await panel.receive({ command: 'load' });
