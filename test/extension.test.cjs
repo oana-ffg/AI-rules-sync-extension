@@ -182,13 +182,15 @@ test('opening the editor loads the rules, and saving an edit updates every rule 
 
 test('a rule file that cannot be written is reported while the others are still saved', async (t) => {
     await withPanel(t, { 'locked.md': 'old', 'AGENTS.md': 'old' }, async (panel) => {
-        fs.chmodSync(path.join(workspaceFolder, 'locked.md'), 0o444);
+        const locked = path.join(workspaceFolder, 'locked.md');
+        fs.chmodSync(locked, 0o444);
         const view = runWebview(panel);
         await deliver(panel, view);
         view.elements.get('editor').value = 'new rules';
         view.elements.get('saveBtn').emit('click');
         await deliver(panel, view);
-        assert.equal(fs.readFileSync(path.join(workspaceFolder, 'locked.md'), 'utf8'), 'old');
+        fs.chmodSync(locked, 0o644); // Windows cannot delete read-only files during cleanup.
+        assert.equal(fs.readFileSync(locked, 'utf8'), 'old');
         assert.equal(fs.readFileSync(path.join(workspaceFolder, 'AGENTS.md'), 'utf8'), 'new rules');
         assert.equal(errors.length, 1);
         assert.match(errors[0], /locked\.md: /);
@@ -236,6 +238,7 @@ test('no workspace with an empty config reports a failure', async (t) => {
     await withPanel(t, {}, async (panel) => {
         workspaceFolder = undefined;
         await panel.receive({ command: 'save', content: 'rules' });
+        assert.equal(panel.messages.at(-1).command, 'saveResults');
         assert.equal(panel.messages.at(-1).error, 'No workspace folder found');
     });
 });
