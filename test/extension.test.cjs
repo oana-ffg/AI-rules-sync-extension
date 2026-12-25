@@ -403,6 +403,27 @@ test('keeps a byte order mark and its frontmatter with their own file', async (t
     });
 });
 
+test('keeps each file line endings and ignores them when comparing rules', async (t) => {
+    const crlf = 'one\r\ntwo\r\n';
+    const mixed = 'one\r\ntwo\n';
+    const mdc = '---\r\nalwaysApply: true\r\n---\r\n' + crlf;
+    await withPanel(t, { 'AGENTS.md': crlf, 'mixed.md': mixed, 'rules.mdc': mdc, 'CLAUDE.md': 'one\ntwo\n' }, async (panel) => {
+        const read = () => ruleFiles.map((file) => fs.readFileSync(path.join(workspaceFolder, file), 'utf8'));
+        await panel.receive({ command: 'load' });
+        assert.deepEqual(panel.messages.at(-1).files.map((file) => file.inSync), [true, true, true, true]);
+
+        // A textarea returns LF whatever the loaded file used.
+        await panel.receive({ command: 'save', content: 'one\ntwo\n' });
+        assert.deepEqual(read(), [crlf, mixed, mdc, 'one\ntwo\n']);
+
+        await panel.receive({ command: 'save', content: 'one\nthree\n' });
+        const edited = 'one\r\nthree\r\n';
+        assert.deepEqual(read(), [edited, edited, '---\r\nalwaysApply: true\r\n---\r\n' + edited, 'one\nthree\n']);
+        assert.deepEqual(panel.messages.at(-1).files.map((file) => file.inSync), [true, true, true, true]);
+        assert.deepEqual(warnings, []);
+    });
+});
+
 async function countWrites(t, operation) {
     const counts = { writes: 0, writtenBytes: 0, mkdir: 0 };
     const writeFile = fs.writeFileSync;

@@ -55,10 +55,17 @@ function splitFrontmatter(text: string): { frontmatter: string; body: string } {
     return { frontmatter, body: text.slice(frontmatter.length) };
 }
 
-function joinFrontmatter(frontmatter: string, body: string): string {
+// The editor's textarea always returns LF, so rules are compared and shared with LF line endings.
+function toLf(text: string): string {
+    return text.replace(/\r\n?/g, '\n');
+}
+
+// Combine a file's own frontmatter with the shared rules, in the line endings the file already uses.
+function composeRuleFile({ frontmatter = '', text = '' }: RuleFile, rules: string): string {
+    const eol = /\r?\n/.exec(text)?.[0] ?? '\n';
     // Frontmatter that ended the file has no newline after its closing fence.
-    const separator = frontmatter.endsWith('---') ? (frontmatter.includes('\r\n') ? '\r\n' : '\n') : '';
-    return frontmatter + separator + body;
+    const separator = frontmatter.endsWith('---') ? eol : '';
+    return frontmatter + separator + rules.replace(/\n/g, eol);
 }
 
 function errorMessage(error: unknown): string {
@@ -81,7 +88,7 @@ function readRuleFiles(workspace: string, files: string[]): RuleFile[] {
             const stats = fs.statSync(fullPath);
             const text = fs.readFileSync(fullPath, 'utf8');
             const { frontmatter, body } = splitFrontmatter(text);
-            return { file, state: 'present', fullPath, frontmatter, body, text, lastModified: stats.mtime.toISOString() };
+            return { file, state: 'present', fullPath, frontmatter, body: toLf(body), text, lastModified: stats.mtime.toISOString() };
         } catch (error) {
             if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { file, state: 'missing', fullPath };
             return { file, state: 'error', error: errorMessage(error) };
@@ -317,9 +324,9 @@ class AgentRulesPanel {
         const results: SaveResult[] = files.map(f => {
             if (!f.fullPath || f.state === 'error') return { file: f.file, success: false, error: f.error };
             try {
-                const text = joinFrontmatter(f.frontmatter ?? '', content);
-                // Leave identical bytes and mtimes untouched, avoiding unnecessary watcher events.
-                if (f.state === 'present' && f.text === text) return { file: f.file, success: true };
+                const text = composeRuleFile(f, content);
+                // Leave files that already hold these rules untouched, avoiding unnecessary watcher events.
+                if (f.text !== undefined && toLf(f.text) === toLf(text)) return { file: f.file, success: true };
                 if (f.state === 'missing') {
                     fs.mkdirSync(path.dirname(f.fullPath), { recursive: true });
                 }
