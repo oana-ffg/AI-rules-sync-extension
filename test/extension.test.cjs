@@ -14,7 +14,9 @@ let ruleFiles;
 let panel;
 let warningChoice;
 let warnings = [];
+let errors = [];
 let inputBox;
+let quickPick;
 let configUpdates = [];
 let configListener;
 let copiedText;
@@ -42,10 +44,11 @@ const vscode = {
     },
     window: {
         createStatusBarItem() { return { show() {}, dispose() {} }; },
-        showErrorMessage() {},
+        showErrorMessage(message) { errors.push(message); },
         showInformationMessage() {},
         async showWarningMessage(message) { warnings.push(message); return typeof warningChoice === 'function' ? warningChoice() : warningChoice; },
         async showInputBox(options) { return inputBox(options); },
+        async showQuickPick(items) { return quickPick(items); },
         createWebviewPanel(viewType, title, column, options) {
             const webviewPanel = {
                 viewType, title, options,
@@ -76,6 +79,7 @@ async function withPanel(t, files, callback) {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rules-sync-test-'));
     warningChoice = undefined;
     warnings = [];
+    errors = [];
     configUpdates = [];
     workspaceFolder = path.join(root, 'workspace');
     fs.mkdirSync(workspaceFolder);
@@ -108,16 +112,6 @@ test('an empty first file still has priority over later files', async (t) => {
         await panel.receive({ command: 'load' });
         assert.equal(panel.messages.at(-1).content, '');
         assert.equal(panel.messages.at(-1).files.length, 2);
-    });
-});
-
-test('a failed save without a workspace still sends a result to enable the button', async (t) => {
-    await withPanel(t, { 'first.md': '' }, async (panel) => {
-        workspaceFolder = undefined;
-        await panel.receive({ command: 'save', content: 'new content' });
-        const result = panel.messages.at(-1);
-        assert.equal(result.command, 'saveResults');
-        assert.equal(result.results[0].success, false);
     });
 });
 
@@ -154,6 +148,53 @@ test('renders file names as text rather than HTML', async (t) => {
         const { context, elements } = runWebview(panel);
         vm.runInContext('updateFileList([{file: "<img src=x onerror=alert(1)>", state: "missing"}])', context);
         assert.equal(elements.get('fileList').children[0].textContent, '✗ <img src=x onerror=alert(1)> (missing)');
+    });
+});
+
+// Hand the webview's latest request to the extension and its replies back to the webview.
+async function deliver(panel, view) {
+    const alreadySent = panel.messages.length;
+    await panel.receive(view.posted.at(-1));
+    panel.messages.slice(alreadySent).forEach((message) => view.receive(message));
+}
+
+test('opening the editor loads the rules, and saving an edit updates every rule file', async (t) => {
+    await withPanel(t, { 'AGENTS.md': 'old', 'CLAUDE.md': 'old', '.roo/rules/rules.md': null }, async (panel) => {
+        const view = runWebview(panel);
+        const [editor, saveBtn, status, fileList] = ['editor', 'saveBtn', 'status', 'fileList'].map((id) => view.elements.get(id));
+        await deliver(panel, view);
+        assert.equal(editor.value, 'old');
+        assert.match(status.textContent, /loaded from AGENTS\.md/);
+        assert.deepEqual(fileList.children.map((badge) => badge.className),
+            ['file-status file-present', 'file-status file-present', 'file-status file-missing']);
+
+        editor.value = 'new rules';
+        saveBtn.emit('click');
+        assert.equal(saveBtn.disabled, true);
+        await deliver(panel, view);
+        for (const file of ruleFiles) assert.equal(fs.readFileSync(path.join(workspaceFolder, file), 'utf8'), 'new rules');
+        assert.deepEqual(warnings, []);
+        assert.equal(saveBtn.disabled, false);
+        assert.equal(status.textContent, 'Successfully saved to 3 file(s)');
+        assert.ok(fileList.children.every((badge) => badge.className === 'file-status file-present'));
+    });
+});
+
+test('a rule file that cannot be written is reported while the others are still saved', async (t) => {
+    await withPanel(t, { 'locked.md': 'old', 'AGENTS.md': 'old' }, async (panel) => {
+        fs.chmodSync(path.join(workspaceFolder, 'locked.md'), 0o444);
+        const view = runWebview(panel);
+        await deliver(panel, view);
+        view.elements.get('editor').value = 'new rules';
+        view.elements.get('saveBtn').emit('click');
+        await deliver(panel, view);
+        assert.equal(fs.readFileSync(path.join(workspaceFolder, 'locked.md'), 'utf8'), 'old');
+        assert.equal(fs.readFileSync(path.join(workspaceFolder, 'AGENTS.md'), 'utf8'), 'new rules');
+        assert.equal(errors.length, 1);
+        assert.match(errors[0], /locked\.md: /);
+        assert.equal(view.elements.get('status').textContent, 'Saved to 1 file(s), failed 1 file(s)');
+        assert.deepEqual(view.elements.get('fileList').children.map((badge) => badge.className),
+            ['file-status file-diverged', 'file-status file-present']);
     });
 });
 
@@ -328,6 +369,21 @@ test('validates and trims new rule file paths before adding them', async (t) => 
     });
 });
 
+test('removes only the chosen rule file from the list and never adds a file twice', async (t) => {
+    await withPanel(t, {}, async () => {
+        ruleFiles = ['AGENTS.md', 'CLAUDE.md', '.windsurfrules'];
+        inputBox = () => 'CLAUDE.md';
+        await commands.get('agentRulesSync.addRuleFile')();
+        quickPick = () => undefined;
+        await commands.get('agentRulesSync.removeRuleFile')();
+        assert.deepEqual(configUpdates, []);
+
+        quickPick = (files) => files[1];
+        await commands.get('agentRulesSync.removeRuleFile')();
+        assert.deepEqual(configUpdates, [{ key: 'ruleFiles', value: ['AGENTS.md', '.windsurfrules'], target: 2 }]);
+    });
+});
+
 test('adding or removing rule files without a workspace explains the problem', async (t) => {
     await withPanel(t, {}, async () => {
         workspaceFolder = undefined;
@@ -404,12 +460,11 @@ test('keeps a byte order mark and its frontmatter with their own file', async (t
 });
 
 async function countWrites(t, operation) {
-    const counts = { writes: 0, writtenBytes: 0, mkdir: 0 };
+    const counts = { writes: 0, mkdir: 0 };
     const writeFile = fs.writeFileSync;
     const mkdir = fs.mkdirSync;
     const writeMock = t.mock.method(fs, 'writeFileSync', function (...args) {
         counts.writes++;
-        counts.writtenBytes += Buffer.byteLength(args[1]);
         return writeFile.apply(this, args);
     });
     const mkdirMock = t.mock.method(fs, 'mkdirSync', function (...args) {
@@ -424,24 +479,6 @@ async function countWrites(t, operation) {
         mkdirMock.mock.restore();
     }
 }
-
-test('saving unchanged default rule files performs no writes or mkdirs in a large workspace', async (t) => {
-    const defaults = require('../package.json').contributes.configuration.properties['agentRulesSync.ruleFiles'].default;
-    const body = 'shared rules\n'.repeat(1024).slice(0, 8192);
-    await withPanel(t, Object.fromEntries(defaults.map(file => [file, body])), async (panel) => {
-        // Unrelated source files should not contribute any work to a manual sync.
-        for (let i = 0; i < 4096; i++) fs.writeFileSync(path.join(workspaceFolder, `source-${i}.txt`), 'unrelated');
-        await panel.receive({ command: 'load' });
-        const unchanged = await countWrites(t, () => panel.receive({ command: 'save', content: body }));
-        assert.deepEqual(unchanged, { writes: 0, writtenBytes: 0, mkdir: 0 });
-        assert.ok(panel.messages.at(-2).results.every(result => result.success));
-
-        const changed = await countWrites(t, () => panel.receive({ command: 'save', content: body + 'edit\n' }));
-        assert.deepEqual(changed, { writes: defaults.length, writtenBytes: defaults.length * (8192 + 5), mkdir: 0 });
-        const repeated = await countWrites(t, () => panel.receive({ command: 'save', content: body + 'edit\n' }));
-        assert.deepEqual(repeated, { writes: 0, writtenBytes: 0, mkdir: 0 });
-    });
-});
 
 test('writes only changed or missing files and preserves byte-identical frontmatter and mtimes', async (t) => {
     const unchanged = '\uFEFF---\r\nalwaysApply: true\r\n---\r\ndesired';

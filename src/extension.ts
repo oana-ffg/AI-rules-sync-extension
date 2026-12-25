@@ -274,11 +274,7 @@ class AgentRulesPanel {
             this.diagnostics.recordSave('no workspace');
             const error = 'No workspace folder found';
             vscode.window.showErrorMessage(error);
-            this._panel.webview.postMessage({
-                command: 'saveResults',
-                error,
-                results: syncedFiles.map(file => ({ file, success: false, error }))
-            });
+            this._panel.webview.postMessage({ command: 'saveResults', error, results: [] });
             return;
         }
 
