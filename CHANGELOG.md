@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.3.1
+
+- Preserve each rule file’s line endings when saving. Files that differ only in line endings stay in sync.
+- Keep rules after an empty YAML header visible even when the rules contain a Markdown divider.
+
 ## 1.3.0
 
 - Report issues directly from the rules editor or with **Agent Rules: Report Issue** in the Command Palette.
