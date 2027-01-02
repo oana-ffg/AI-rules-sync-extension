@@ -15,12 +15,19 @@ let panel;
 let warningChoice;
 let warnings = [];
 let errors = [];
+let infos = [];
 let inputBox;
 let quickPick;
 let configUpdates = [];
 let configListener;
 let copiedText;
 let openedUrl;
+const secretStore = new Map();
+const secrets = {
+    async get(key) { return secretStore.get(key); },
+    async store(key, value) { secretStore.set(key, value); },
+    async delete(key) { secretStore.delete(key); },
+};
 const vscode = {
     version: '1.110.2',
     Uri: { parse: value => value },
@@ -45,7 +52,7 @@ const vscode = {
     window: {
         createStatusBarItem() { return { show() {}, dispose() {} }; },
         showErrorMessage(message) { errors.push(message); },
-        showInformationMessage() {},
+        showInformationMessage(message) { infos.push(message); },
         async showWarningMessage(message) { warnings.push(message); return typeof warningChoice === 'function' ? warningChoice() : warningChoice; },
         async showInputBox(options) { return inputBox(options); },
         async showQuickPick(items) { return quickPick(items); },
@@ -73,7 +80,7 @@ Module._load = function (name, ...args) {
 };
 let extension;
 try { extension = require('../out/extension'); } finally { Module._load = originalLoad; }
-extension.activate({ extension: { packageJSON: { version: '1.2.0' } }, subscriptions: [] });
+extension.activate({ extension: { packageJSON: { version: '1.2.0' } }, secrets, subscriptions: [] });
 
 async function withPanel(t, files, callback) {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rules-sync-test-'));
@@ -712,6 +719,61 @@ test('cancels the host HTTPS request from the form and re-enables editing', asyn
     assert.equal(view.elements.get('submit').disabled, false);
     assert.equal(view.elements.get('description').value, 'Keep this description');
     assert.match(view.elements.get('error').textContent, /cancelled/);
+});
+
+test('configures and clears the local issue reporter token via VS Code secret storage', async (t) => {
+    const originalRequest = https.request;
+    const seenAuth = [];
+    t.after(() => {
+        https.request = originalRequest;
+        secretStore.clear();
+        infos = [];
+        errors = [];
+    });
+    infos = [];
+    errors = [];
+    let seenInputOptions;
+    inputBox = (options) => {
+        seenInputOptions = options;
+        assert.equal(options.password, true);
+        assert.equal(options.validateInput('bad token'), 'Token must contain only printable ASCII characters with no spaces.');
+        assert.equal(options.validateInput('valid_token'), undefined);
+        assert.equal(options.validateInput(''), undefined);
+        return 'vscode_owner_tok\n';
+    };
+    await commands.get('agentRulesSync.configureIssueReporterToken')();
+    assert.equal(seenInputOptions.password, true);
+    assert.equal(secretStore.get('agentRulesSync.issueIntakeOwnerToken'), 'vscode_owner_tok');
+    assert.match(infos.at(-1), /Saved local issue reporter token/);
+    assert.ok(!infos.join('\n').includes('vscode_owner_tok'));
+
+    https.request = (url, options, receive) => {
+        seenAuth.push([url.pathname, options.headers?.Authorization]);
+        const request = new EventEmitter();
+        request.end = (body) => {
+            const response = new EventEmitter();
+            response.statusCode = url.pathname === '/v1/challenge' ? 200 : 201;
+            response.headers = {};
+            receive(response);
+            const reply = url.pathname === '/v1/challenge'
+                ? { token: 't', difficulty: 0, expiresAt: new Date(Date.now() + 60_000).toISOString() }
+                : { ok: true, reportId: JSON.parse(body).reportId };
+            response.emit('data', Buffer.from(JSON.stringify(reply)));
+            response.emit('end');
+        };
+        return request;
+    };
+    commands.get('agentRulesSync.reportIssue')();
+    const report = panel;
+    t.after(() => report.dispose());
+    await report.receive({ command: 'submit', message: 'SecretStorage auth check' });
+    assert.equal(report.messages.at(-1).ok, true);
+    assert.deepEqual(seenAuth, [['/v1/challenge', undefined], ['/v1/reports', 'Bearer vscode_owner_tok']]);
+
+    inputBox = () => '';
+    await commands.get('agentRulesSync.configureIssueReporterToken')();
+    assert.equal(secretStore.has('agentRulesSync.issueIntakeOwnerToken'), false);
+    assert.match(infos.at(-1), /Cleared local issue reporter token/);
 });
 
 test('bounds HTTPS responses and requests while retaining retry headers on non-JSON errors', async (t) => {

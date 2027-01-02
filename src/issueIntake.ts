@@ -4,6 +4,8 @@ import { request } from 'https';
 import { solveProof } from './reportProof';
 
 const INTAKE_URL = 'https://issue-intake.firefungames.workers.dev';
+export const OWNER_TOKEN_SECRET_KEY = 'agentRulesSync.issueIntakeOwnerToken';
+const OWNER_TOKEN_PATTERN = /^[\x21-\x7e]+$/;
 const PROJECT = 'ai-rules-sync-extension';
 const MAX_BODY_BYTES = 65_536;
 const MAX_LOG_BYTES = 50_000;
@@ -34,7 +36,12 @@ type Response = {
     body: Record<string, unknown> | null;
 };
 
-type Transport = (route: '/v1/challenge' | '/v1/reports', signal: AbortSignal, body?: string) => Promise<Response>;
+type Transport = (route: '/v1/challenge' | '/v1/reports', signal: AbortSignal, body?: string, authorization?: string) => Promise<Response>;
+export type OwnerTokenLookup =
+    | { status: 'absent' }
+    | { status: 'present'; token: string }
+    | { status: 'failed' };
+type OwnerTokenProvider = () => Promise<OwnerTokenLookup> | OwnerTokenLookup;
 
 type FailureOptions = { retryAt?: number; blocked?: boolean; deliveryUncertain?: boolean };
 
@@ -146,7 +153,8 @@ export class IssueReporter {
     constructor(
         private readonly transport: Transport = sendRequest,
         private readonly proof = solveProof,
-        private readonly now = Date.now
+        private readonly now = Date.now,
+        private readonly ownerToken?: OwnerTokenProvider
     ) {}
 
     private attemptFor(key: string): Attempt {
@@ -216,6 +224,9 @@ export class IssueReporter {
         if (status === 400 && (body?.error === 'invalid_report' || body?.error === 'invalid_json')) {
             return failure('The report service rejected the report format. Check the form and try again.');
         }
+        if (status === 401) {
+            return failure('The local reporter token was rejected by the report service.');
+        }
         if (status === 415) return failure('The report service rejected the JSON request. Use the fallback controls to report the issue.');
         attempt.deliveryUncertain ||= sent;
         return failure(UNAVAILABLE, { deliveryUncertain: attempt.deliveryUncertain });
@@ -256,9 +267,23 @@ export class IssueReporter {
                 if (bodyTooLarge(payload)) return failure(TOO_LARGE);
                 const blockedBeforeSend = this.canAttempt(attempt);
                 if (blockedBeforeSend) return blockedBeforeSend;
+                let authorization: string | undefined;
+                if (this.ownerToken) {
+                    const lookup = await this.ownerToken();
+                    if (lookup.status === 'failed') {
+                        return failure('Could not read the local reporter token from VS Code secret storage.');
+                    }
+                    if (lookup.status === 'present') {
+                        const token = validateOwnerToken(lookup.token);
+                        if (!token) {
+                            return failure('Could not read the local reporter token from VS Code secret storage.');
+                        }
+                        authorization = `Bearer ${token}`;
+                    }
+                }
                 attempt.firstSentAt ??= this.now();
                 stage = 'send report';
-                const response = await this.transport('/v1/reports', signal, payload);
+                const response = await this.transport('/v1/reports', signal, payload, authorization);
                 stage = 'prepare report';
                 const { status, body } = response;
                 if ((status === 201 || (status === 200 && body?.duplicate === true)) &&
@@ -297,7 +322,12 @@ export class IssueReporter {
     }
 }
 
-async function sendRequest(route: Parameters<Transport>[0], signal: AbortSignal, body?: string): Promise<Response> {
+async function sendRequest(
+    route: Parameters<Transport>[0],
+    signal: AbortSignal,
+    body?: string,
+    authorization?: string
+): Promise<Response> {
     const timeoutController = new AbortController();
     const abort = () => timeoutController.abort();
     signal.addEventListener('abort', abort, { once: true });
@@ -305,13 +335,17 @@ async function sendRequest(route: Parameters<Transport>[0], signal: AbortSignal,
     const timeout = setTimeout(abort, HTTP_TIMEOUT_MS);
     try {
         return await new Promise<Response>((resolve, reject) => {
-            const req = request(new URL(route, INTAKE_URL), {
+            const url = new URL(route, INTAKE_URL);
+            const headers: Record<string, string | number> | undefined = body === undefined ? undefined : {
+                'Content-Type': 'application/json',
+                'Content-Length': Buffer.byteLength(body, 'utf8'),
+                ...(route === '/v1/reports' && authorization && url.protocol === 'https:' && url.host === new URL(INTAKE_URL).host
+                    ? { Authorization: authorization } : {})
+            };
+            const req = request(url, {
                 method: body === undefined ? 'GET' : 'POST',
                 signal: timeoutController.signal,
-                headers: body === undefined ? undefined : {
-                    'Content-Type': 'application/json',
-                    'Content-Length': Buffer.byteLength(body, 'utf8')
-                }
+                headers
             }, res => {
                 const chunks: Buffer[] = [];
                 let bytes = 0;
@@ -346,4 +380,24 @@ async function sendRequest(route: Parameters<Transport>[0], signal: AbortSignal,
         clearTimeout(timeout);
         signal.removeEventListener('abort', abort);
     }
+}
+
+export function validateOwnerToken(raw: string | undefined): string | undefined {
+    if (typeof raw !== 'string') return undefined;
+    const trimmed = raw.replace(/[\r\n]+$/, '');
+    return trimmed && OWNER_TOKEN_PATTERN.test(trimmed) ? trimmed : undefined;
+}
+
+export async function readSecretOwnerToken(
+    secrets: { get(key: string): Thenable<string | undefined> }
+): Promise<OwnerTokenLookup> {
+    let raw: string | undefined;
+    try {
+        raw = await secrets.get(OWNER_TOKEN_SECRET_KEY);
+    } catch {
+        return { status: 'failed' };
+    }
+    if (raw === undefined) return { status: 'absent' };
+    const token = validateOwnerToken(raw);
+    return token ? { status: 'present', token } : { status: 'failed' };
 }
