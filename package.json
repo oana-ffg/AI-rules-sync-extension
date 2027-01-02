@@ -41,6 +41,11 @@
         "category": "Agent Rules"
       },
       {
+        "command": "agentRulesSync.configureIssueReporterToken",
+        "title": "Configure Issue Reporter Token",
+        "category": "Agent Rules"
+      },
+      {
         "command": "agentRulesSync.addRuleFile",
         "title": "Add Agent Rule File",
         "category": "Agent Rules"

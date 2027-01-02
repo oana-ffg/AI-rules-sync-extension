@@ -1,7 +1,7 @@
 const assert = require('node:assert/strict');
 const { createHash } = require('node:crypto');
 const { test } = require('node:test');
-const { IssueReporter, prepareReport, serializeReport } = require('../out/issueIntake');
+const { IssueReporter, OWNER_TOKEN_SECRET_KEY, prepareReport, readSecretOwnerToken, serializeReport } = require('../out/issueIntake');
 const { hasLeadingZeroBits, solveProof } = require('../out/reportProof');
 const { SyncDiagnostics } = require('../out/reportDiagnostics');
 
@@ -357,4 +357,51 @@ test('reports local proof failures and logs the failed stage without including r
     assert.match(result.message, /extension could not complete the security check/);
     assert.match(messages.join('\n'), /failed to solve challenge/);
     assert.doesNotMatch(messages.join('\n'), /private|workspace/);
+});
+
+test('attaches validated owner bearer token only to /v1/reports, blocks POST on credential failure, and surfaces 401', async () => {
+    const authSeen = [];
+    const reporter = new IssueReporter(async (route, _signal, body, authorization) => {
+        authSeen.push([route, authorization]);
+        if (route === '/v1/challenge') return challenge('tok');
+        return { status: 201, body: { ok: true, reportId: JSON.parse(body).reportId } };
+    }, async () => '0', () => NOW, async () => ({ status: 'present', token: 'ext_owner_token\n' }));
+    const ok = await reporter.submit(report(), new AbortController().signal);
+    assert.equal(ok.ok, true);
+    assert.deepEqual(authSeen, [['/v1/challenge', undefined], ['/v1/reports', 'Bearer ext_owner_token']]);
+
+    const rejected = new IssueReporter(async route => {
+        if (route === '/v1/challenge') return challenge('tok2');
+        return { status: 401, body: { ok: false, error: 'unauthorized', message: 'Invalid reporter token.' } };
+    }, async () => '0', () => NOW, async () => ({ status: 'present', token: 'revoked' }));
+    const fail = await rejected.submit(report(), new AbortController().signal);
+    assert.equal(fail.ok, false);
+    assert.match(fail.message, /reporter token was rejected/);
+
+    const routesOnCredFail = [];
+    const credFail = new IssueReporter(async route => {
+        routesOnCredFail.push(route);
+        return challenge('tok3');
+    }, async () => '0', () => NOW, async () => ({ status: 'failed' }));
+    const credResult = await credFail.submit(report(), new AbortController().signal);
+    assert.equal(credResult.ok, false);
+    assert.match(credResult.message, /VS Code secret storage/);
+    assert.deepEqual(routesOnCredFail, ['/v1/challenge']);
+
+    const store = new Map();
+    const secrets = {
+        async get(key) {
+            assert.equal(key, OWNER_TOKEN_SECRET_KEY);
+            return store.get(key);
+        }
+    };
+    assert.deepEqual(await readSecretOwnerToken(secrets), { status: 'absent' });
+    store.set(OWNER_TOKEN_SECRET_KEY, 'secret_tok_123\n');
+    assert.deepEqual(await readSecretOwnerToken(secrets), { status: 'present', token: 'secret_tok_123' });
+    store.set(OWNER_TOKEN_SECRET_KEY, 'bad token');
+    assert.deepEqual(await readSecretOwnerToken(secrets), { status: 'failed' });
+    assert.deepEqual(
+        await readSecretOwnerToken({ async get() { throw new Error('locked'); } }),
+        { status: 'failed' }
+    );
 });

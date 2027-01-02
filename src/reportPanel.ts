@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import * as vscode from 'vscode';
-import { IssueReporter, prepareReport } from './issueIntake';
+import { IssueReporter, prepareReport, readSecretOwnerToken } from './issueIntake';
 import { SyncDiagnostics } from './reportDiagnostics';
 
 const GITHUB_ISSUES = 'https://github.com/oana-ffg/AI-rules-sync-extension/issues';
@@ -8,9 +8,20 @@ const GITHUB_ISSUES = 'https://github.com/oana-ffg/AI-rules-sync-extension/issue
 export class ReportIssuePanel implements vscode.Disposable {
     private panel: vscode.WebviewPanel | undefined;
     private active: AbortController | undefined;
-    private readonly reporter = new IssueReporter();
+    private readonly reporter: IssueReporter;
 
-    constructor(private readonly appVersion: string, private readonly sync: SyncDiagnostics) {}
+    constructor(
+        private readonly appVersion: string,
+        private readonly sync: SyncDiagnostics,
+        secrets?: Pick<vscode.SecretStorage, 'get'>
+    ) {
+        this.reporter = new IssueReporter(
+            undefined,
+            undefined,
+            undefined,
+            secrets ? () => readSecretOwnerToken(secrets) : undefined
+        );
+    }
 
     show(): void {
         const column = vscode.window.activeTextEditor?.viewColumn ?? vscode.ViewColumn.One;

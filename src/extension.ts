@@ -2,6 +2,7 @@ import * as vscode from 'vscode';
 import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
+import { OWNER_TOKEN_SECRET_KEY, validateOwnerToken } from './issueIntake';
 import { ReportIssuePanel } from './reportPanel';
 import { SyncDiagnostics } from './reportDiagnostics';
 
@@ -98,8 +99,33 @@ function readRuleFiles(workspace: string, files: string[]): RuleFile[] {
 
 export function activate(context: vscode.ExtensionContext) {
     const syncDiagnostics = new SyncDiagnostics();
-    const reportIssue = new ReportIssuePanel(context.extension.packageJSON.version, syncDiagnostics);
+    const reportIssue = new ReportIssuePanel(context.extension.packageJSON.version, syncDiagnostics, context.secrets);
     const openReport = vscode.commands.registerCommand('agentRulesSync.reportIssue', () => reportIssue.show());
+    const configureReporterToken = vscode.commands.registerCommand('agentRulesSync.configureIssueReporterToken', async () => {
+        const input = await vscode.window.showInputBox({
+            password: true,
+            prompt: 'Enter the local FireFun issue reporter token, or leave blank to clear it',
+            placeHolder: 'Leave blank to remove any stored token',
+            ignoreFocusOut: true,
+            validateInput: (value) => {
+                if (!value) return undefined;
+                return validateOwnerToken(value) ? undefined : 'Token must contain only printable ASCII characters with no spaces.';
+            }
+        });
+        if (input === undefined) return;
+        if (input === '') {
+            await context.secrets.delete(OWNER_TOKEN_SECRET_KEY);
+            vscode.window.showInformationMessage('Cleared local issue reporter token.');
+            return;
+        }
+        const token = validateOwnerToken(input);
+        if (!token) {
+            vscode.window.showErrorMessage('Invalid local issue reporter token.');
+            return;
+        }
+        await context.secrets.store(OWNER_TOKEN_SECRET_KEY, token);
+        vscode.window.showInformationMessage('Saved local issue reporter token.');
+    });
     const openRulesEditor = vscode.commands.registerCommand('agentRulesSync.openRulesEditor', () => {
         AgentRulesPanel.createOrShow(syncDiagnostics, () => reportIssue.show());
     });
@@ -164,7 +190,7 @@ export function activate(context: vscode.ExtensionContext) {
         vscode.window.showInformationMessage(`Removed ${fileToRemove} from agent rule files`);
     });
 
-    context.subscriptions.push(statusBarItem, openRulesEditor, addRuleFile, removeRuleFile, openReport, reportIssue);
+    context.subscriptions.push(statusBarItem, openRulesEditor, addRuleFile, removeRuleFile, openReport, configureReporterToken, reportIssue);
 }
 
 /**
